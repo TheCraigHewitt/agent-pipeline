@@ -1,0 +1,8 @@
+agent: claude
+target_branch: main
+skip_promotion: true
+max_review_iterations: 2
+
+test:
+  build: npm run build
+  unit: npm test -- --run

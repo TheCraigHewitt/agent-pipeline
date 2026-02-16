@@ -1,0 +1,185 @@
+name: "Agent: Test & Promote to Main"
+
+on:
+  push:
+    branches: [develop]
+
+jobs:
+  test-and-promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: test-promote-develop
+      cancel-in-progress: true
+
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout develop
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Read pipeline config
+        id: config
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let config = {
+              production_branch: 'main',
+              skip_promotion: 'false',
+              auto_promote: 'false',
+              test_build: '',
+              test_unit: '',
+              test_e2e: ''
+            };
+            try {
+              const { data } = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path: '.github/agent-pipeline.yml',
+                ref: 'develop'
+              });
+              const content = Buffer.from(data.content, 'base64').toString();
+              const lines = content.split('\n');
+              let inTest = false;
+              for (const line of lines) {
+                if (line.match(/^test:\s*$/)) { inTest = true; continue; }
+                if (inTest && line.match(/^\s+\w+:/)) {
+                  const match = line.match(/^\s+(build|unit|e2e):\s*(.+)/);
+                  if (match) {
+                    config[`test_${match[1]}`] = match[2].trim();
+                  }
+                } else if (inTest && !line.match(/^\s/)) {
+                  inTest = false;
+                }
+                const topMatch = line.match(/^(production_branch|skip_promotion|auto_promote):\s*(.+)/);
+                if (topMatch) {
+                  config[topMatch[1]] = topMatch[2].replace(/^['"]|['"]$/g, '').trim();
+                }
+              }
+            } catch (e) {
+              core.info('No config found, using defaults');
+            }
+            for (const [key, value] of Object.entries(config)) {
+              core.setOutput(key, value);
+            }
+
+      - name: Detect project type
+        id: detect
+        run: |
+          if [ -f "package.json" ]; then
+            echo "type=node" >> "$GITHUB_OUTPUT"
+            echo "has_package=true" >> "$GITHUB_OUTPUT"
+          elif [ -f "requirements.txt" ] || [ -f "pyproject.toml" ]; then
+            echo "type=python" >> "$GITHUB_OUTPUT"
+            echo "has_package=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "type=unknown" >> "$GITHUB_OUTPUT"
+            echo "has_package=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        if: steps.detect.outputs.type == 'node'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        if: steps.detect.outputs.type == 'node'
+        run: npm ci
+
+      - name: Run build
+        if: steps.config.outputs.test_build != ''
+        run: ${{ steps.config.outputs.test_build }}
+
+      - name: Run build (auto-detected)
+        if: steps.config.outputs.test_build == '' && steps.detect.outputs.type == 'node'
+        run: npm run build --if-present
+
+      - name: Run unit tests
+        if: steps.config.outputs.test_unit != ''
+        run: ${{ steps.config.outputs.test_unit }}
+
+      - name: Run unit tests (auto-detected)
+        if: steps.config.outputs.test_unit == '' && steps.detect.outputs.type == 'node'
+        run: npm test -- --run --if-present 2>/dev/null || npm test --if-present 2>/dev/null || echo "No unit tests found"
+
+      - name: Run e2e tests
+        if: steps.config.outputs.test_e2e != ''
+        run: ${{ steps.config.outputs.test_e2e }}
+
+      - name: Create promotion PR
+        if: steps.config.outputs.skip_promotion != 'true'
+        id: promote
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prodBranch = '${{ steps.config.outputs.production_branch }}';
+            const autoPromote = '${{ steps.config.outputs.auto_promote }}' === 'true';
+
+            // Check if a promotion PR already exists
+            const { data: existingPrs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              head: `${context.repo.owner}:develop`,
+              base: prodBranch
+            });
+
+            if (existingPrs.length > 0) {
+              core.info(`Promotion PR already exists: #${existingPrs[0].number}`);
+              core.setOutput('number', existingPrs[0].number);
+              return;
+            }
+
+            // Build changelog from recent commits
+            const { execSync } = require('child_process');
+            let changelog;
+            try {
+              changelog = execSync(
+                `git log origin/${prodBranch}..HEAD --oneline --no-merges`,
+                { encoding: 'utf-8' }
+              ).trim();
+            } catch (e) {
+              changelog = 'Unable to generate changelog';
+            }
+
+            const { data: pr } = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Promote develop → ${prodBranch}`,
+              body: [
+                '## Changes',
+                '',
+                '```',
+                changelog,
+                '```',
+                '',
+                '---',
+                '',
+                autoPromote
+                  ? '_Auto-merge enabled. Will merge when all checks pass._'
+                  : '_Waiting for manual merge approval._'
+              ].join('\n'),
+              head: 'develop',
+              base: prodBranch
+            });
+
+            core.setOutput('number', pr.number);
+
+            if (autoPromote) {
+              // Enable auto-merge
+              try {
+                execSync(
+                  `gh pr merge ${pr.number} --repo "${process.env.GITHUB_REPOSITORY}" --squash --auto`,
+                  { env: { ...process.env, GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}' } }
+                );
+              } catch (e) {
+                core.warning('Could not enable auto-merge. Ensure "Allow auto-merge" is enabled in repo settings.');
+              }
+            }

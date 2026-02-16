@@ -1,0 +1,32 @@
+# agent-pipeline configuration
+# Place this file at .github/agent-pipeline.yml in your repo.
+# All fields are optional — sensible defaults are used if omitted.
+
+# AI agent: "codex" or "claude"
+agent: claude
+
+# Label that triggers the pipeline (applied to GitHub issues)
+trigger_label: agent
+
+# Branch strategy
+target_branch: develop        # Where agent PRs merge to
+production_branch: main       # Where promotion PRs merge to
+
+# Safety limits
+max_review_iterations: 3      # Max review fix cycles before human takeover
+agent_timeout: 30             # Minutes before agent times out
+
+# Test commands (auto-detected from package.json if omitted)
+# test:
+#   build: npm run build
+#   unit: npm test -- --run
+#   e2e: npx playwright test
+
+# Promotion behavior
+skip_promotion: false          # Set true to skip develop→main promotion
+auto_promote: false            # Set true to auto-merge promotion PRs
+
+# Additional context for the agent prompt (optional)
+# agent_context: |
+#   This is a Next.js app using Supabase.
+#   Follow CLAUDE.md for all conventions.

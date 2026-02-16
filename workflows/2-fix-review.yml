@@ -1,0 +1,229 @@
+name: "Agent: Fix Review Feedback"
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+jobs:
+  fix-review:
+    # Only run on agent PRs when changes are requested
+    if: >-
+      github.event.review.state == 'changes_requested' &&
+      contains(github.event.pull_request.labels.*.name, 'agent-pr') &&
+      !contains(github.event.pull_request.labels.*.name, 'needs-human-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: agent-fix-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+
+    steps:
+      - name: Read pipeline config
+        id: config
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let config = {
+              agent: 'claude',
+              max_review_iterations: 3,
+              agent_context: ''
+            };
+            try {
+              const { data } = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path: '.github/agent-pipeline.yml'
+              });
+              const content = Buffer.from(data.content, 'base64').toString();
+              const lines = content.split('\n');
+              for (const line of lines) {
+                const match = line.match(/^(\w+):\s*(.+)/);
+                if (match) {
+                  const [, key, value] = match;
+                  if (key in config) {
+                    config[key] = value.replace(/^['"]|['"]$/g, '').trim();
+                  }
+                }
+              }
+            } catch (e) {
+              core.info('No config found, using defaults');
+            }
+            for (const [key, value] of Object.entries(config)) {
+              core.setOutput(key, value);
+            }
+
+      - name: Check iteration count
+        id: iteration
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const labels = context.payload.pull_request.labels.map(l => l.name);
+            let current = 0;
+            for (const label of labels) {
+              const match = label.match(/^review-iteration-(\d+)$/);
+              if (match) {
+                current = parseInt(match[1], 10);
+              }
+            }
+            const max = parseInt('${{ steps.config.outputs.max_review_iterations }}', 10);
+            core.setOutput('current', current);
+            core.setOutput('exceeded', current >= max ? 'true' : 'false');
+
+      - name: Bail if iteration limit reached
+        if: steps.iteration.outputs.exceeded == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.pull_request.number;
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              labels: ['needs-human-review']
+            });
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: '⚠️ Review iteration limit reached (${{ steps.config.outputs.max_review_iterations }}). A human needs to review and resolve remaining feedback.'
+            });
+            core.setFailed('Iteration limit reached');
+
+      - name: Checkout PR branch
+        if: steps.iteration.outputs.exceeded != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 1
+
+      - name: Gather review comments
+        if: steps.iteration.outputs.exceeded != 'true'
+        id: comments
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.pull_request.number;
+
+            // Get the review that triggered this
+            const review = context.payload.review;
+
+            // Get all review comments on this PR
+            const { data: comments } = await github.rest.pulls.listReviewComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              per_page: 100
+            });
+
+            // Get the review body + inline comments
+            let feedback = '';
+            if (review.body) {
+              feedback += `## Review Summary\n${review.body}\n\n`;
+            }
+
+            // Filter to comments from this review
+            const reviewComments = comments.filter(c => c.pull_request_review_id === review.id);
+            if (reviewComments.length > 0) {
+              feedback += '## Inline Comments\n';
+              for (const c of reviewComments) {
+                feedback += `\n### ${c.path}${c.line ? ` (line ${c.line})` : ''}\n${c.body}\n`;
+              }
+            }
+
+            // If no inline comments from this review, include all recent comments
+            if (reviewComments.length === 0 && comments.length > 0) {
+              feedback += '## All Review Comments\n';
+              for (const c of comments.slice(-20)) {
+                feedback += `\n### ${c.path}${c.line ? ` (line ${c.line})` : ''}\n${c.body}\n`;
+              }
+            }
+
+            core.setOutput('feedback', feedback);
+
+      - name: Run Claude agent to fix review
+        if: steps.iteration.outputs.exceeded != 'true' && steps.config.outputs.agent == 'claude'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            A code reviewer has requested changes on this pull request. Fix all the issues described below.
+
+            PR #${{ github.event.pull_request.number }}: ${{ github.event.pull_request.title }}
+
+            ${{ steps.comments.outputs.feedback }}
+
+            ${{ steps.config.outputs.agent_context }}
+
+            Instructions:
+            - Read the repo's CLAUDE.md (if it exists) for conventions.
+            - Address every piece of feedback from the reviewer.
+            - Do NOT create a git commit — the action handles that.
+          allowed_tools: "Bash,Read,Write,Edit,Glob,Grep"
+
+      - name: Run Codex agent to fix review
+        if: steps.iteration.outputs.exceeded != 'true' && steps.config.outputs.agent == 'codex'
+        uses: openai/codex-action@v1
+        with:
+          api_key: ${{ secrets.OPENAI_API_KEY }}
+          mode: full-auto
+          sandbox: workspace-write
+          prompt: |
+            A code reviewer has requested changes on this pull request. Fix all the issues described below.
+
+            PR #${{ github.event.pull_request.number }}: ${{ github.event.pull_request.title }}
+
+            ${{ steps.comments.outputs.feedback }}
+
+            ${{ steps.config.outputs.agent_context }}
+
+            Instructions:
+            - Address every piece of feedback from the reviewer.
+            - Follow existing code patterns and conventions.
+
+      - name: Push fixes and update labels
+        if: steps.iteration.outputs.exceeded != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { execSync } = require('child_process');
+            const status = execSync('git status --porcelain').toString().trim();
+            const prNumber = context.payload.pull_request.number;
+            const current = parseInt('${{ steps.iteration.outputs.current }}', 10);
+            const next = current + 1;
+
+            if (status) {
+              execSync('git add -A');
+              execSync(`git commit -m "fix: address review feedback (iteration ${next})"`);
+              execSync('git push');
+            }
+
+            // Remove old iteration label, add new one
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                name: `review-iteration-${current}`
+              });
+            } catch (e) { /* label may not exist */ }
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              labels: [`review-iteration-${next}`]
+            });
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: `🔄 Review feedback addressed (iteration ${next}/${${{ steps.config.outputs.max_review_iterations }}}). Waiting for re-review...`
+            });

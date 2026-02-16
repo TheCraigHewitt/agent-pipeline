@@ -1,0 +1,137 @@
+name: "Agent: Merge Approved PR"
+
+on:
+  pull_request_review:
+    types: [submitted]
+  check_suite:
+    types: [completed]
+
+jobs:
+  merge:
+    # Only merge agent PRs that are approved
+    if: >-
+      (github.event_name == 'pull_request_review' &&
+       github.event.review.state == 'approved' &&
+       contains(github.event.pull_request.labels.*.name, 'agent-pr')) ||
+      (github.event_name == 'check_suite' &&
+       github.event.check_suite.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: agent-merge-${{ github.event.pull_request.number || github.event.check_suite.head_sha }}
+      cancel-in-progress: false
+
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Find agent PR (for check_suite events)
+        id: find-pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let prNumber;
+
+            if (context.eventName === 'pull_request_review') {
+              prNumber = context.payload.pull_request.number;
+            } else {
+              // check_suite — find PRs for this commit
+              const { data: prs } = await github.rest.pulls.list({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                head: `${context.repo.owner}:${context.payload.check_suite.head_branch}`
+              });
+              const agentPr = prs.find(pr => pr.labels.some(l => l.name === 'agent-pr'));
+              if (!agentPr) {
+                core.info('No agent PR found for this check suite');
+                return;
+              }
+              prNumber = agentPr.number;
+            }
+
+            core.setOutput('number', prNumber);
+
+      - name: Check PR is ready to merge
+        if: steps.find-pr.outputs.number
+        id: check
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = parseInt('${{ steps.find-pr.outputs.number }}', 10);
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber
+            });
+
+            if (pr.state !== 'open') {
+              core.info('PR is not open');
+              return;
+            }
+
+            if (!pr.labels.some(l => l.name === 'agent-pr')) {
+              core.info('PR does not have agent-pr label');
+              return;
+            }
+
+            // Check reviews — need at least one approval
+            const { data: reviews } = await github.rest.pulls.listReviews({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber
+            });
+
+            const lastReviewByUser = {};
+            for (const review of reviews) {
+              if (review.state === 'APPROVED' || review.state === 'CHANGES_REQUESTED') {
+                lastReviewByUser[review.user.login] = review.state;
+              }
+            }
+
+            const hasApproval = Object.values(lastReviewByUser).some(s => s === 'APPROVED');
+            const hasChangesRequested = Object.values(lastReviewByUser).some(s => s === 'CHANGES_REQUESTED');
+
+            if (!hasApproval || hasChangesRequested) {
+              core.info('PR does not have clean approval');
+              return;
+            }
+
+            // Check status checks
+            const { data: status } = await github.rest.repos.getCombinedStatusForRef({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: pr.head.sha
+            });
+
+            const { data: checkRuns } = await github.rest.checks.listForRef({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: pr.head.sha,
+              per_page: 100
+            });
+
+            // Exclude our own workflow from check evaluation
+            const relevantChecks = checkRuns.check_runs.filter(
+              c => !c.name.startsWith('Agent:') && c.status === 'completed'
+            );
+            const failedChecks = relevantChecks.filter(c => c.conclusion === 'failure');
+
+            if (failedChecks.length > 0) {
+              core.info(`${failedChecks.length} checks failed: ${failedChecks.map(c => c.name).join(', ')}`);
+              return;
+            }
+
+            core.setOutput('ready', 'true');
+
+      - name: Merge PR
+        if: steps.check.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr merge ${{ steps.find-pr.outputs.number }} \
+            --repo "${{ github.repository }}" \
+            --squash \
+            --auto

@@ -1,0 +1,15 @@
+agent: claude
+target_branch: develop
+production_branch: main
+max_review_iterations: 3
+
+test:
+  build: npm run build
+  unit: npm test -- --run
+  e2e: npx playwright test
+
+auto_promote: false
+
+agent_context: |
+  This is a Next.js app. Follow CLAUDE.md for conventions.
+  Use the App Router pattern. Run `npm run lint` before committing.
